@@ -10,6 +10,8 @@ The Docker command mounts the repo at `/usr/src/app`. This is critical — Renov
 
 The cache directory must be at `/tmp/renovate/cache` inside the container. Mounting to other paths (like `/tmp/cache`) causes EACCES permission errors because the Renovate container runs as a non-root user.
 
+The script runs the container as the calling user in group 0 (`--user "$(id -u):0"`); the image is built for any uid in that group. Without it the container writes as its own uid 12021: on Linux it then cannot create directories in a cache that belongs to you (EACCES), and the files it does write cannot be deleted by you. Docker Desktop hides both.
+
 ```bash
 -v "/tmp/renovate-cache:/tmp/renovate/cache"
 ```
@@ -105,6 +107,10 @@ In local mode, Renovate uses `git ls-files` to discover files. Brand-new files t
 If Renovate fails with obscure errors about lookups or network, try clearing the cache:
 ```bash
 rm -rf /tmp/renovate-cache
+```
+A cache written by an earlier version of the script, as the container's uid 12021, cannot be removed that way; `run.sh` refuses to run on it and prints this instead:
+```bash
+docker run --rm -v /tmp/renovate-cache:/c alpine rm -rf /c/containerbase /c/renovate
 ```
 
 ### ARM architecture (Apple Silicon)

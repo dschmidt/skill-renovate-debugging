@@ -62,9 +62,16 @@ if [ "$CONFIG_FOUND" = false ]; then
 fi
 
 # --- Prepare cache ---
-# Pre-create cache subdirectories so the non-root container user can write to them.
-# Without this, Renovate fails with EACCES when trying to mkdir inside the mount.
+# The container runs as the calling user (see --user below), so the cache it
+# writes belongs to that user and can be removed with a plain rm -rf.
 mkdir -p /tmp/renovate-cache/containerbase
+
+if [ ! -w /tmp/renovate-cache ] || find /tmp/renovate-cache ! -user "$(id -u)" -print -quit 2>/dev/null | grep -q .; then
+  echo "ERROR: /tmp/renovate-cache holds files of another user, from a run as the"
+  echo "container's own user. Remove them once, through Docker:"
+  echo "  docker run --rm -v /tmp/renovate-cache:/c alpine rm -rf /c/containerbase /c/renovate"
+  exit 1
+fi
 
 # --- Run Renovate ---
 echo ""
@@ -72,7 +79,14 @@ echo "Running Renovate (log level: $LOG_LEVEL)..."
 echo "Repository: $REPO_ROOT"
 echo ""
 
+# --user: the image runs as any uid in group 0 (its directories are writable by
+# the group). Without it the container writes the mounted cache as uid 12021,
+# which on Linux (unlike Docker Desktop) cannot create directories in a cache
+# owned by the calling user (EACCES), and leaves files the user cannot delete.
+# set +e: a failed run still gets its summary; the exit code is passed on.
+set +e
 docker run --rm \
+  --user "$(id -u):0" \
   -v "$REPO_ROOT:/usr/src/app" \
   -v "/tmp/renovate-cache:/tmp/renovate/cache" \
   -e LOG_LEVEL="$LOG_LEVEL" \
@@ -80,8 +94,8 @@ docker run --rm \
   renovate/renovate:latest \
   --platform=local \
   > "$LOGFILE" 2>&1
-
 DOCKER_EXIT=$?
+set -e
 echo "Done. (exit code: $DOCKER_EXIT)"
 
 if [ "$FULL_OUTPUT" = true ]; then
@@ -103,8 +117,12 @@ PKGFILES_JSON=$(awk '/^DEBUG: packageFiles with updates/{found=1; next} found &&
 
 # Config validation
 echo "--- Config Validation ---"
-if grep -qiE "(Invalid|config-validation)" "$LOGFILE"; then
-  grep -iE "(Invalid|config-validation)" "$LOGFILE" | head -20
+# Messages about the configuration itself. A bare "invalid" also matches the
+# skipReason of a dependency (invalid-value, invalid-version), which is not a
+# configuration problem.
+CONFIG_PATTERN="config-validation|config validation|invalid configuration|configuration (error|warning)|Config error"
+if grep -qiE "$CONFIG_PATTERN" "$LOGFILE"; then
+  grep -iE "$CONFIG_PATTERN" "$LOGFILE" | head -20
 else
   echo "No config validation errors found."
 fi
@@ -138,22 +156,24 @@ fi
 echo ""
 
 # Warnings
+# Renovate's text log starts each entry with its level, padded to six
+# characters: " WARN:", "ERROR:", "FATAL:".
 echo "--- Warnings ---"
-WARN_COUNT=$(grep -c '"WARN"' "$LOGFILE" 2>/dev/null || true)
+WARN_COUNT=$(grep -cE '^ ?WARN:' "$LOGFILE" 2>/dev/null || true)
 WARN_COUNT=${WARN_COUNT:-0}
 echo "Total warnings: $WARN_COUNT"
 if [ "$WARN_COUNT" -gt 0 ]; then
-  grep '"WARN"' "$LOGFILE" 2>/dev/null | head -15
+  grep -E '^ ?WARN:' "$LOGFILE" 2>/dev/null | head -15
 fi
 echo ""
 
 # Errors
 echo "--- Errors ---"
-ERROR_COUNT=$(grep -c '"ERROR"' "$LOGFILE" 2>/dev/null || true)
+ERROR_COUNT=$(grep -cE '^(ERROR|FATAL):' "$LOGFILE" 2>/dev/null || true)
 ERROR_COUNT=${ERROR_COUNT:-0}
 echo "Total errors: $ERROR_COUNT"
 if [ "$ERROR_COUNT" -gt 0 ]; then
-  grep '"ERROR"' "$LOGFILE" 2>/dev/null | head -15
+  grep -E '^(ERROR|FATAL):' "$LOGFILE" 2>/dev/null | head -15
 fi
 echo ""
 
